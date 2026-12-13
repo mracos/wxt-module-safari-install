@@ -6,9 +6,13 @@ import { tmpdir } from 'node:os';
 
 import {
   DEFAULT_DEPLOYMENT_TARGET,
+  bundlesToResign,
+  developerIdIdentity,
   findApp,
   findXcodeproj,
+  notaryAuthArgs,
   resolveOptions,
+  withoutGetTaskAllow,
   xcodebuildArgs,
 } from '../lib.js';
 
@@ -70,13 +74,21 @@ test('resolveOptions falls back to defaults', () => {
     sign: 'auto',
     install: false,
     dmg: false,
+    notarize: false,
     deploymentTarget: DEFAULT_DEPLOYMENT_TARGET,
   });
 });
 
 test('resolveOptions takes config over defaults', () => {
   const resolved = resolveOptions(
-    { team: 'ABC1234567', sign: 'adhoc', install: true, dmg: true, deploymentTarget: '13.0' },
+    {
+      team: 'ABC1234567',
+      sign: 'adhoc',
+      install: true,
+      dmg: true,
+      notarize: true,
+      deploymentTarget: '13.0',
+    },
     {},
   );
 
@@ -85,6 +97,7 @@ test('resolveOptions takes config over defaults', () => {
     sign: 'adhoc',
     install: true,
     dmg: true,
+    notarize: true,
     deploymentTarget: '13.0',
   });
 });
@@ -96,10 +109,12 @@ test('resolveOptions takes env over config', () => {
       WXT_SAFARI_SIGN: 'adhoc',
       WXT_SAFARI_INSTALL: '1',
       WXT_SAFARI_DMG: '1',
+      WXT_SAFARI_NOTARIZE: '1',
       WXT_SAFARI_DEPLOYMENT_TARGET: '11.0',
     },
   );
 
+  assert.equal(resolved.notarize, true);
   assert.equal(resolved.sign, 'adhoc');
   assert.equal(resolved.install, true);
   assert.equal(resolved.dmg, true);
@@ -172,4 +187,128 @@ test('xcodebuildArgs signs ad-hoc without provisioning', () => {
   // A team would send xcodebuild looking for a provisioning profile we don't have.
   assert.ok(args.includes('DEVELOPMENT_TEAM='));
   assert.ok(args.includes('PROVISIONING_PROFILE_SPECIFIER='));
+});
+
+test("xcodebuildArgs signs with the team's Developer ID, hardened and timestamped", () => {
+  const args = xcodebuildArgs({ ...base, sign: 'developer-id', team: 'ABC1234567' });
+
+  assert.ok(!args.includes('-allowProvisioningUpdates'));
+  assert.ok(args.includes('CODE_SIGN_STYLE=Manual'));
+  assert.ok(args.includes('CODE_SIGN_IDENTITY=Developer ID Application'));
+  assert.ok(args.includes('DEVELOPMENT_TEAM=ABC1234567'));
+  assert.ok(args.includes('ENABLE_HARDENED_RUNTIME=YES'));
+  assert.ok(args.includes('OTHER_CODE_SIGN_FLAGS=--timestamp'));
+  assert.equal(args.at(-1), 'build');
+});
+
+test('xcodebuildArgs refuses Developer ID signing without a team', () => {
+  assert.throws(() => xcodebuildArgs({ ...base, sign: 'developer-id' }), /needs a team/);
+});
+
+const IDENTITIES = `  1) ${'A'.repeat(40)} "Apple Development: Someone (AAAAAAAAAA)"
+  2) ${'B'.repeat(40)} "Developer ID Application: Other Company Inc. (OTHER12345)"
+  3) ${'C'.repeat(40)} "Developer ID Application: Jane Doe (ABC1234567)"
+     3 valid identities found`;
+
+test('developerIdIdentity picks the Developer ID of the given team by hash', () => {
+  assert.equal(developerIdIdentity(IDENTITIES, 'ABC1234567'), 'C'.repeat(40));
+  assert.equal(developerIdIdentity(IDENTITIES, 'OTHER12345'), 'B'.repeat(40));
+});
+
+test('developerIdIdentity returns null when the team has no Developer ID', () => {
+  assert.equal(developerIdIdentity(IDENTITIES, 'AAAAAAAAAA'), null);
+  assert.equal(developerIdIdentity('', 'ABC1234567'), null);
+});
+
+test('notaryAuthArgs prefers a keychain profile', () => {
+  const args = notaryAuthArgs('ABC1234567', {
+    WXT_SAFARI_NOTARY_PROFILE: 'mine',
+    WXT_SAFARI_NOTARY_APPLE_ID: 'me@example.com',
+    WXT_SAFARI_NOTARY_PASSWORD: 'app-specific',
+  });
+
+  assert.deepEqual(args, ['--keychain-profile', 'mine']);
+});
+
+test('notaryAuthArgs takes an Apple ID with an app-specific password and the team', () => {
+  const args = notaryAuthArgs('ABC1234567', {
+    WXT_SAFARI_NOTARY_APPLE_ID: 'me@example.com',
+    WXT_SAFARI_NOTARY_PASSWORD: 'app-specific',
+  });
+
+  assert.deepEqual(args, [
+    '--apple-id',
+    'me@example.com',
+    '--password',
+    'app-specific',
+    '--team-id',
+    'ABC1234567',
+  ]);
+});
+
+test('notaryAuthArgs takes an App Store Connect API key', () => {
+  const args = notaryAuthArgs(undefined, {
+    WXT_SAFARI_NOTARY_KEY: '/tmp/AuthKey.p8',
+    WXT_SAFARI_NOTARY_KEY_ID: 'KEY123',
+    WXT_SAFARI_NOTARY_ISSUER: 'issuer-uuid',
+  });
+
+  assert.deepEqual(args, [
+    '--key',
+    '/tmp/AuthKey.p8',
+    '--key-id',
+    'KEY123',
+    '--issuer',
+    'issuer-uuid',
+  ]);
+});
+
+test('notaryAuthArgs refuses incomplete credentials', () => {
+  assert.throws(() => notaryAuthArgs('ABC1234567', {}), /WXT_SAFARI_NOTARY_PROFILE/);
+  assert.throws(
+    () =>
+      notaryAuthArgs('ABC1234567', {
+        WXT_SAFARI_NOTARY_KEY: 'k.p8',
+        WXT_SAFARI_NOTARY_KEY_ID: 'KEY123',
+      }),
+    /WXT_SAFARI_NOTARY_ISSUER/,
+  );
+  // An Apple ID notarizes for a team; without one it is not enough.
+  assert.throws(
+    () =>
+      notaryAuthArgs(undefined, {
+        WXT_SAFARI_NOTARY_APPLE_ID: 'me@example.com',
+        WXT_SAFARI_NOTARY_PASSWORD: 'app-specific',
+      }),
+    /WXT_SAFARI_NOTARY_APPLE_ID/,
+  );
+});
+
+test('bundlesToResign lists extensions before their app', () => {
+  const app = join(tree('Milheiro.app/Contents/PlugIns/Milheiro Extension.appex'), 'Milheiro.app');
+  writeFileSync(join(app, 'Contents', 'PlugIns', 'notes.txt'), '');
+
+  assert.deepEqual(bundlesToResign(app), [
+    join(app, 'Contents', 'PlugIns', 'Milheiro Extension.appex'),
+    app,
+  ]);
+});
+
+test('bundlesToResign is just the app when it has no extensions', () => {
+  const app = join(tree('Plain.app/Contents'), 'Plain.app');
+
+  assert.deepEqual(bundlesToResign(app), [app]);
+});
+
+test('withoutGetTaskAllow keeps every other entitlement, the sandbox included', () => {
+  const kept = withoutGetTaskAllow({
+    'com.apple.security.app-sandbox': true,
+    'com.apple.security.get-task-allow': true,
+    'com.apple.security.network.client': true,
+  });
+
+  assert.deepEqual(kept, {
+    'com.apple.security.app-sandbox': true,
+    'com.apple.security.network.client': true,
+  });
 });

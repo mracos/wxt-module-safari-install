@@ -1,9 +1,19 @@
 import { defineWxtModule } from 'wxt/modules';
 import { execFileSync } from 'node:child_process';
-import { rmSync, cpSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { rmSync, cpSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, dirname, basename, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { LSREGISTER, findApp, findXcodeproj, resolveOptions, xcodebuildArgs } from './lib.js';
+import {
+  LSREGISTER,
+  bundlesToResign,
+  developerIdIdentity,
+  findApp,
+  findXcodeproj,
+  notaryAuthArgs,
+  resolveOptions,
+  withoutGetTaskAllow,
+  xcodebuildArgs,
+} from './lib.js';
 
 /**
  * Runs on `build:done` for the Safari target only. Must be listed AFTER
@@ -17,12 +27,18 @@ export default defineWxtModule({
   setup(wxt, options) {
     if (wxt.config.browser !== 'safari') return;
 
-    const { sign, install, dmg, team, deploymentTarget } = resolveOptions(options);
+    const { sign, install, dmg, notarize, team, deploymentTarget } = resolveOptions(options);
 
     wxt.hook('build:done', async (wxt2) => {
       const log = wxt2.logger;
       if (process.platform !== 'darwin') {
         throw new Error('safari-install requires macOS.');
+      }
+      // Checked before xcodebuild, which takes minutes: a notarized build that
+      // cannot be notarized should fail first, not last.
+      const notaryAuth = notarize ? notaryAuthArgs(team) : [];
+      if (notarize && (sign !== 'developer-id' || !dmg)) {
+        throw new Error("safari-install: notarize needs sign 'developer-id' and dmg.");
       }
 
       const xcproj = findXcodeproj(resolve(wxt2.config.root, '.output'));
@@ -56,6 +72,30 @@ export default defineWxtModule({
       }
       log.success(`safari-install: built ${app}`);
 
+      /** The team's Developer ID, by hash; only looked up for `developer-id`. */
+      let identity = '';
+      if (sign === 'developer-id') {
+        const identities = execFileSync('security', ['find-identity', '-v', '-p', 'codesigning'], {
+          encoding: 'utf8',
+        });
+        identity = developerIdIdentity(identities, /** @type {string} */ (team)) ?? '';
+        if (!identity) throw new Error(`safari-install: no Developer ID Application for ${team}.`);
+        const work = mkdtempSync(join(tmpdir(), 'wxt-safari-entitlements-'));
+        for (const bundle of bundlesToResign(app)) {
+          // prettier-ignore
+          const xml = execFileSync('codesign', ['-d', '--entitlements', '-', '--xml', bundle], { encoding: 'utf8' });
+          // prettier-ignore
+          const current = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], { input: xml, encoding: 'utf8' }));
+          const file = join(work, `${basename(bundle)}.plist`);
+          // prettier-ignore
+          writeFileSync(file, execFileSync('plutil', ['-convert', 'xml1', '-o', '-', '-'], { input: JSON.stringify(withoutGetTaskAllow(current)) }));
+          // prettier-ignore
+          execFileSync('codesign', ['--force', '--sign', identity, '--options', 'runtime', '--timestamp', '--entitlements', file, bundle], { stdio: 'inherit' });
+        }
+        rmSync(work, { recursive: true, force: true });
+        log.success('safari-install: re-signed for distribution, without get-task-allow');
+      }
+
       if (dmg) {
         const out = join(wxt2.config.root, '.output', `${appName}.dmg`);
         const stage = mkdtempSync(join(tmpdir(), 'wxt-safari-dmg-'));
@@ -66,6 +106,22 @@ export default defineWxtModule({
         execFileSync('hdiutil', ['create', '-volname', appName, '-srcfolder', stage, '-ov', '-format', 'UDZO', out], { stdio: 'inherit' });
         rmSync(stage, { recursive: true, force: true });
         log.success(`safari-install: packaged ${out}`);
+
+        if (identity) {
+          execFileSync('codesign', ['--sign', identity, '--timestamp', out], { stdio: 'inherit' });
+        }
+        if (notarize) {
+          log.info('safari-install: notarizing (waits for Apple, usually a few minutes)');
+          // prettier-ignore
+          const result = JSON.parse(execFileSync('xcrun', ['notarytool', 'submit', out, ...notaryAuth, '--wait', '--output-format', 'json'], { encoding: 'utf8' }));
+          if (result.status !== 'Accepted') {
+            // prettier-ignore
+            const notes = execFileSync('xcrun', ['notarytool', 'log', result.id, ...notaryAuth], { encoding: 'utf8' });
+            throw new Error(`safari-install: notarization ${result.status}:\n${notes}`);
+          }
+          execFileSync('xcrun', ['stapler', 'staple', out], { stdio: 'inherit' });
+          log.success(`safari-install: notarized and stapled ${out}`);
+        }
       }
 
       if (!install) return;

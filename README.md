@@ -97,16 +97,18 @@ Worth adding to `package.json` scripts, so a plain build stays a plain build:
 
 ## Options
 
-| Option             | Type                | Default  | Notes                                                               |
-| ------------------ | ------------------- | -------- | ------------------------------------------------------------------- |
-| `team`             | `string`            | –        | Apple team ID for `auto` signing.                                   |
-| `sign`             | `'auto' \| 'adhoc'` | `'auto'` | `auto`: `-allowProvisioningUpdates` + team. `adhoc`: local signing. |
-| `install`          | `boolean`           | `false`  | Copy to `/Applications` and launch.                                 |
-| `dmg`              | `boolean`           | `false`  | Also package the app into `.output/<name>.dmg`.                     |
-| `deploymentTarget` | `string`            | `'11.0'` | Minimum macOS stamped into the app, instead of the build SDK's.     |
+| Option             | Type                                  | Default  | Notes                                                                                                               |
+| ------------------ | ------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------- |
+| `team`             | `string`                              | –        | Apple team ID for `auto` signing.                                                                                   |
+| `sign`             | `'auto' \| 'adhoc' \| 'developer-id'` | `'auto'` | `auto`: `-allowProvisioningUpdates` + team. `adhoc`: local signing. `developer-id`: for distribution, needs `team`. |
+| `install`          | `boolean`                             | `false`  | Copy to `/Applications` and launch.                                                                                 |
+| `dmg`              | `boolean`                             | `false`  | Also package the app into `.output/<name>.dmg`.                                                                     |
+| `notarize`         | `boolean`                             | `false`  | Sign, notarize and staple the `.dmg`. Needs `developer-id` + `dmg`.                                                 |
+| `deploymentTarget` | `string`                              | `'11.0'` | Minimum macOS stamped into the app, instead of the build SDK's.                                                     |
 
 Every option has an env override, which wins over the config: `WXT_SAFARI_SIGN`,
-`WXT_SAFARI_INSTALL`, `WXT_SAFARI_DMG`, `WXT_SAFARI_DEPLOYMENT_TARGET`. The
+`WXT_SAFARI_INSTALL`, `WXT_SAFARI_DMG`, `WXT_SAFARI_NOTARIZE`,
+`WXT_SAFARI_DEPLOYMENT_TARGET`. The
 boolean ones accept `0` and `false` to force the option off for one run.
 
 ### Choosing a signing mode
@@ -116,6 +118,34 @@ boolean ones accept `0` and `false` to force the option off for one run.
 - **`adhoc`** signs locally and needs no Apple account, but Safari only loads it
   with **Develop → Allow Unsigned Extensions** ticked, which resets on restart.
   Good for CI artifacts and for trying the module before setting up an account.
+
+### Distributing outside the App Store
+
+`developer-id` plus `notarize` produce a `.dmg` that Gatekeeper opens without
+"Open Anyway", and whose extension Safari (18.4 or later) lists without "Allow
+Unsigned Extensions". Both are needed: Safari skips a Developer ID extension
+that is not notarized, even with that toggle on. The module also re-signs the
+app and its extensions without `get-task-allow`, the debugger entitlement
+`xcodebuild build` adds, which notarization rejects.
+
+```sh
+WXT_SAFARI_SIGN=developer-id WXT_SAFARI_DMG=1 WXT_SAFARI_NOTARIZE=1 wxt build -b safari
+```
+
+It needs your team's **Developer ID Application** certificate in the keychain
+and notary credentials in env, never in config:
+
+- Locally, a profile saved once with
+  `xcrun notarytool store-credentials <name>`, named in
+  `WXT_SAFARI_NOTARY_PROFILE`.
+- In CI, an Apple ID with an app-specific password (`WXT_SAFARI_NOTARY_APPLE_ID`,
+  `WXT_SAFARI_NOTARY_PASSWORD`; it notarizes for `team`), or an App Store
+  Connect API key: `WXT_SAFARI_NOTARY_KEY` (path to the `.p8`),
+  `WXT_SAFARI_NOTARY_KEY_ID` and `WXT_SAFARI_NOTARY_ISSUER`.
+
+The certificate is picked by team, so a keychain holding Developer IDs of
+several teams signs with the right one. Notarization runs on the `.dmg`, the
+outermost container, and covers the app inside.
 
 ## How it works
 
